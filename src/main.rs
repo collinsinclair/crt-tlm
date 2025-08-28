@@ -1,0 +1,319 @@
+use std::env;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+// Protocol constants from ICD
+const START_MARKER: u32 = 1234567890;
+const END_MARKER: i32 = -1234567890;
+const TM_REQUEST_SIZE: u32 = 64;
+
+// Telemetry channels (from ICD Table 58)
+const TM_CHANNEL_A: u32 = 0;
+const TM_CHANNEL_B: u32 = 1;
+const TM_CHANNEL_C: u32 = 2;
+const TM_CHANNEL_D: u32 = 3;
+const TM_CHANNEL_E: u32 = 4;
+const TM_CHANNEL_F: u32 = 5;
+const TM_CHANNEL_G: u32 = 6;
+const TM_CHANNEL_H: u32 = 7;
+
+// Data flow types
+const PERMANENT_FLOW: u32 = 0;
+const SINGLE_FRAME: u32 = 1;
+const PERMANENT_FLOW_DUMMY: u32 = 2;
+const STOP_TM: u32 = 0x80;
+
+#[derive(Debug)]
+struct TelemetryMessage {
+    time_tag_1: u32,
+    time_tag_2: u32,
+    sequence_counter: u32,
+    frame_check_result: u32,
+    frame_sync_status: u32,
+    bit_slip_status: u32,
+    tm_delay: u32,
+    frame_length: u32,
+    sync_word_length: u32,
+    frame_check_decoder: u32,
+    transmitted_data_info: u32,
+    payload: Vec<u8>,
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() != 4 {
+        println!("Usage: {} <ip_address> <tm_channel> <flow_type>", args[0]);
+        println!("  ip_address: CORTEX CRT IP address");
+        println!("  tm_channel: A, B, C, D, E, F, G, or H");
+        println!("  flow_type: permanent, single, permanent_dummy, or stop");
+        println!();
+        println!("Example: {} 192.168.1.100 C permanent", args[0]);
+        return;
+    }
+
+    let ip = &args[1];
+    let channel = &args[2];
+    let flow_type = &args[3];
+
+    let tm_channel = match channel.to_uppercase().as_str() {
+        "A" => TM_CHANNEL_A,
+        "B" => TM_CHANNEL_B,
+        "C" => TM_CHANNEL_C,
+        "D" => TM_CHANNEL_D,
+        "E" => TM_CHANNEL_E,
+        "F" => TM_CHANNEL_F,
+        "G" => TM_CHANNEL_G,
+        "H" => TM_CHANNEL_H,
+        _ => {
+            eprintln!("Invalid channel: {}. Use A-H", channel);
+            return;
+        }
+    };
+
+    let data_flow = match flow_type.to_lowercase().as_str() {
+        "permanent" => PERMANENT_FLOW,
+        "single" => SINGLE_FRAME,
+        "permanent_dummy" => PERMANENT_FLOW_DUMMY,
+        "stop" => STOP_TM,
+        _ => {
+            eprintln!("Invalid flow type: {}. Use permanent, single, permanent_dummy, or stop", flow_type);
+            return;
+        }
+    };
+
+    println!("Connecting to CORTEX CRT at {}:3070", ip);
+    println!("Channel: {}, Flow Type: {}", channel, flow_type);
+
+    if let Err(e) = run_client(ip, tm_channel, data_flow) {
+        eprintln!("Error: {}", e);
+    }
+}
+
+fn run_client(ip: &str, tm_channel: u32, data_flow: u32) -> Result<(), Box<dyn std::error::Error>> {
+    // Connect to telemetry port (3070)
+    let address = format!("{}:3070", ip);
+    let mut stream = TcpStream::connect(&address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+
+    println!("Connected to {}", address);
+
+    // Send telemetry request
+    let request = build_telemetry_request(tm_channel, data_flow);
+    stream.write_all(&request)?;
+    println!("Sent telemetry request");
+
+    if data_flow == STOP_TM {
+        // Handle stop acknowledgement
+        let ack = read_stop_acknowledgement(&mut stream)?;
+        println!("Stop TM acknowledged: {}", ack);
+        return Ok(());
+    }
+
+    // Read telemetry messages
+    let start_time = Instant::now();
+    let mut message_count = 0;
+    let mut total_bytes = 0;
+    let mut last_stats_time = start_time;
+
+    loop {
+        match read_telemetry_message(&mut stream) {
+            Ok(msg) => {
+                message_count += 1;
+                total_bytes += msg.payload.len() + 44; // 44 = header overhead
+
+                // Print basic info for first few messages
+                if message_count <= 5 {
+                    println!("Message {}: seq={}, sync_status={}, frame_len={}, payload_len={}",
+                             message_count, msg.sequence_counter, msg.frame_sync_status,
+                             msg.frame_length, msg.payload.len());
+                }
+
+                // Print throughput stats every 5 seconds
+                if last_stats_time.elapsed() >= Duration::from_secs(5) {
+                    let elapsed = start_time.elapsed().as_secs_f64();
+                    let mbps = (total_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
+                    println!("Stats: {} messages, {:.2} Mbps, {:.0} msg/sec",
+                             message_count, mbps, message_count as f64 / elapsed);
+                    last_stats_time = Instant::now();
+                }
+
+                // For BER testing - you can access msg.payload here
+                // Example: analyze_payload_for_ber(&msg.payload);
+            }
+            Err(e) => {
+                eprintln!("Error reading message: {}", e);
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn build_telemetry_request(tm_channel: u32, data_flow: u32) -> Vec<u8> {
+    let mut request = Vec::with_capacity(64);
+
+    // Standard TCP-IP Header (12 bytes)
+    request.extend(&START_MARKER.to_be_bytes());           // Start marker
+    request.extend(&TM_REQUEST_SIZE.to_be_bytes());       // Message size
+    request.extend(&0u32.to_be_bytes());                  // Flow ID (0 for TM requests)
+
+    // Telemetry request payload (52 bytes)
+    request.extend(&tm_channel.to_be_bytes());            // TM channel
+    request.extend(&0u32.to_be_bytes());                  // Buffered frames (0 = real-time)
+    request.extend(&data_flow.to_be_bytes());             // Data flow type
+    request.extend(&0u32.to_be_bytes());                  // Filtering param 1
+    request.extend(&0u32.to_be_bytes());                  // Filtering param 2  
+    request.extend(&0u32.to_be_bytes());                  // Filtering param 3
+    request.extend(&0u32.to_be_bytes());                  // Filtering param 4
+    request.extend(&0u32.to_be_bytes());                  // First time tag field
+    request.extend(&0u32.to_be_bytes());                  // Second time tag field
+    request.extend(&0u32.to_be_bytes());                  // Last time tag field 1
+    request.extend(&0u32.to_be_bytes());                  // Last time tag field 2
+    request.extend(&0u32.to_be_bytes());                  // File parameters
+
+    // Postamble (4 bytes)
+    request.extend(&END_MARKER.to_be_bytes());
+
+    assert_eq!(request.len(), 64);
+    request
+}
+
+fn read_u32_be(stream: &mut TcpStream) -> Result<u32, std::io::Error> {
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn read_i32_be(stream: &mut TcpStream) -> Result<i32, std::io::Error> {
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf)?;
+    Ok(i32::from_be_bytes(buf))
+}
+
+fn read_stop_acknowledgement(stream: &mut TcpStream) -> Result<String, Box<dyn std::error::Error>> {
+    // Read header
+    let start = read_u32_be(stream)?;
+    // let size = read_u32_be(stream)?;
+    // let flow_id = read_u32_be(stream)?;
+
+    if start != START_MARKER {
+        return Err("Invalid start marker in stop ack".into());
+    }
+
+    // Read response code
+    let code = read_u32_be(stream)?;
+
+    // Read postamble
+    let end = read_i32_be(stream)?;
+    if end != END_MARKER {
+        return Err("Invalid end marker in stop ack".into());
+    }
+
+    let result = match code {
+        0 => "OK".to_string(),
+        1 => "Invalid syntax".to_string(),
+        2 => "TM chain not mounted".to_string(),
+        3 => "No matching OTT Data".to_string(),
+        _ => format!("Unknown code: {}", code),
+    };
+
+    Ok(result)
+}
+
+fn read_telemetry_message(stream: &mut TcpStream) -> Result<TelemetryMessage, Box<dyn std::error::Error>> {
+    // Read standard TCP-IP header
+    let start = read_u32_be(stream)?;
+    let total_size = read_u32_be(stream)?;
+    // let flow_id = read_u32_be(stream)?;
+
+    if start != START_MARKER {
+        return Err(format!("Invalid start marker: {} (expected {})", start, START_MARKER).into());
+    }
+
+    // Calculate payload size (total - header - postamble)
+    let payload_size = total_size as usize - 12 - 4;
+
+    // Read telemetry message fields (40 bytes of metadata)
+    let time_tag_1 = read_u32_be(stream)?;
+    let time_tag_2 = read_u32_be(stream)?;
+    let sequence_counter = read_u32_be(stream)?;
+    let frame_check_result = read_u32_be(stream)?;
+    let frame_sync_status = read_u32_be(stream)?;
+    let bit_slip_status = read_u32_be(stream)?;
+    let tm_delay = read_u32_be(stream)?;
+    let frame_length = read_u32_be(stream)?;
+    let sync_word_length = read_u32_be(stream)?;
+    let frame_check_decoder = read_u32_be(stream)?;
+    let transmitted_data_info = read_u32_be(stream)?;
+
+    // Skip unused bytes (8 bytes)
+    let mut unused = [0u8; 8];
+    stream.read_exact(&mut unused)?;
+
+    // Read raw telemetry payload
+    let frame_payload_size = payload_size - 48; // 40 bytes metadata + 8 unused
+    let mut payload = vec![0u8; frame_payload_size];
+    stream.read_exact(&mut payload)?;
+
+    // Read postamble
+    let end = read_i32_be(stream)?;
+    if end != END_MARKER {
+        return Err(format!("Invalid end marker: {} (expected {})", end, END_MARKER).into());
+    }
+
+    Ok(TelemetryMessage {
+        time_tag_1,
+        time_tag_2,
+        sequence_counter,
+        frame_check_result,
+        frame_sync_status,
+        bit_slip_status,
+        tm_delay,
+        frame_length,
+        sync_word_length,
+        frame_check_decoder,
+        transmitted_data_info,
+        payload,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_request_size() {
+        let request = build_telemetry_request(TM_CHANNEL_C, PERMANENT_FLOW);
+        assert_eq!(request.len(), 64);
+    }
+
+    #[test]
+    fn test_request_structure() {
+        let request = build_telemetry_request(TM_CHANNEL_C, PERMANENT_FLOW);
+
+        // Check start marker
+        let start = u32::from_be_bytes([request[0], request[1], request[2], request[3]]);
+        assert_eq!(start, START_MARKER);
+
+        // Check size
+        let size = u32::from_be_bytes([request[4], request[5], request[6], request[7]]);
+        assert_eq!(size, TM_REQUEST_SIZE);
+
+        // Check channel
+        let channel = u32::from_be_bytes([request[12], request[13], request[14], request[15]]);
+        assert_eq!(channel, TM_CHANNEL_C);
+
+        // Check end marker
+        let end_pos = request.len() - 4;
+        let end = i32::from_be_bytes([
+            request[end_pos],
+            request[end_pos + 1],
+            request[end_pos + 2],
+            request[end_pos + 3]
+        ]);
+        assert_eq!(end, END_MARKER);
+    }
+}
