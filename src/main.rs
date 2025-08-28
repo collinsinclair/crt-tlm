@@ -299,7 +299,7 @@ fn read_telemetry_message(
     // Read standard TCP-IP header
     let start = read_u32_be(stream)?;
     let total_size = read_u32_be(stream)?;
-    // let flow_id = read_u32_be(stream)?;
+    let _flow_id = read_u32_be(stream)?;
 
     if start != START_MARKER {
         return Err(format!(
@@ -330,7 +330,7 @@ fn read_telemetry_message(
     stream.read_exact(&mut unused)?;
 
     // Read raw telemetry payload
-    let frame_payload_size = payload_size - 48; // 40 bytes metadata + 8 unused
+    let frame_payload_size = payload_size - 52; // 44 bytes metadata + 8 unused
     let mut payload = vec![0u8; frame_payload_size];
     stream.read_exact(&mut payload)?;
 
