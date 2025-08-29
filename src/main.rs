@@ -356,35 +356,6 @@ fn read_telemetry_message(
     })
 }
 
-// Example function for BER testing - you can modify this
-#[allow(dead_code)]
-fn analyze_payload_for_ber(payload: &[u8]) {
-    // Example BER analysis - count bit errors, calculate error rate, etc.
-    let total_bits = payload.len() * 8;
-    let mut error_count = 0;
-
-    // Simple example: count transitions that might indicate errors
-    // In real BER testing, you'd compare against a known pattern
-    for window in payload.windows(2) {
-        let transitions = (window[0] ^ window[1]).count_ones();
-        if transitions > 4 {
-            // Arbitrary threshold for demo
-            error_count += 1;
-        }
-    }
-
-    if total_bits > 0 {
-        let ber = error_count as f64 / total_bits as f64;
-        if ber > 0.001 {
-            // Only print if BER is significant
-            println!(
-                "Estimated BER: {:.2e} ({} errors in {} bits)",
-                ber, error_count, total_bits
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
